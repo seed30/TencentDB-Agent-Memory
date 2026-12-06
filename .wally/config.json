@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "build": {
+    "command": "cd MemoryCore && npm install && npm pack",
+    "guide": "",
+    "verify": "npm pack --dry-run succeeds; openclaw.plugin.json and package.json openclaw metadata validate; .tgz artifact size <= 2048 KB (CI pack / manifest / size guard jobs)",
+    "rollback": ""
+  },
+  "it": {
+    "command": "hermes-agent/.venv/bin/python MemoryCore/__tests__/e2e/test_hermes_standalone_e2e.py && hermes-agent/.venv/bin/python __tests__/e2e/test_hermes_service_e2e.py",
+    "guide": "",
+    "success_criteria": "Standalone E2E 16/16 passed and Service E2E 23/23 passed; Gateway /health reports vectorStore true; marker recall across sessions and cross-Gateway consistency verified"
+  },
+  "readiness": "ready",
+  "gaps": []
+}
