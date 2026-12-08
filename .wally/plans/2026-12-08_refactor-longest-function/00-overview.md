@@ -11,7 +11,7 @@
 | Workflow | 6 steps |
 | Summary | 精简全仓最长函数 `PipelineWorker.processTask`，提取私有方法并等价合并重复逻辑 |
 | Task Type | Refactor |
-| Status | 01–03 completed; 04 Build & 05 IT [SKIPPED: user authorized; not verified]; 06 Commit awaiting separate authorization |
+| Status | Delivered: commit 5e7cce6 pushed to origin/ai-infra/wally-init-20261208-c60887 |
 | Created | 2026-12-08 |
 | Owner | |
 | Issue | |
@@ -29,13 +29,13 @@
 - [x] 03. Implement → [03-implement.md](./03-implement.md)
 - [x] 04. Build → [04-build.md](./04-build.md) [SKIPPED: user authorized; not verified]
 - [x] 05. IT → [05-it.md](./05-it.md) [SKIPPED: user authorized; not verified]
-- [ ] 06. Commit → [06-review-commit.md](./06-review-commit.md)
+- [x] 06. Commit → [06-review-commit.md](./06-review-commit.md)
 
 ## Current phase
 
-- Phase: 06. Commit (review prepared; Commit/Push need separate authorization)
+- Phase: 06. Commit — completed (commit 5e7cce6, pushed)
 - File: [06-review-commit.md](./06-review-commit.md)
-- Last updated: 2026-12-08 14:39:57
+- Last updated: 2026-12-08 15:18:23
 
 ## Time log
 
@@ -46,7 +46,7 @@
 | 03 | Implement | 2026-12-08 14:30:41 | 2026-12-08 14:38:47 | 8m06s | 1 | `processTask` 311→67 行，9 个私有方法；`npm run build:plugin` 通过，tsc 无新增错误 |
 | 04 | Build | 2026-12-08 14:36:00 | 2026-12-08 14:39:57 | 3m57s | 2 | [SKIPPED: user authorized; not verified] 原 BLOCKED：`npm pack --dry-run` 因既有 `scripts/seed-v2/tsconfig.json` 缺失失败；tsdown 与 3 个 tsc 子项目通过，完整打包与健康检查未验证 |
 | 05 | IT | 2026-12-08 14:36:00 | 2026-12-08 14:39:57 | 3m57s | 2 | [SKIPPED: user authorized; not verified] 原 BLOCKED：`hermes-agent/.venv/bin/python` 与 E2E 脚本均不存在，真实 IT 从未执行，16/16 + 23/23 未验证 |
-| 06 | Commit | | | | | |
+| 06 | Commit | 2026-12-08 14:39:57 | 2026-12-08 15:18:23 | 38m26s | 2 | Final Review + 用户授权提交并推送；commit 5e7cce6 (11 files, 734+/169-)，push 成功；01/02 秒级时间日志缺口已在提交说明披露 |
 
 ## AI Token report (generated during Commit preparation)
 
@@ -83,10 +83,10 @@
 - 04 Build 完整 `npm pack --dry-run` 未通过（既有 `scripts/seed-v2/tsconfig.json` 缺失）；`curl http://localhost:8420/health` exit 7（无部署服务）。
 - 05 IT 的 16/16 standalone + 23/23 service E2E 判据未验证；增量覆盖率因唯一测试文件被环境跳过而无法测量（未伪造数值）。
 - 04/05 已按 `[SKIPPED: user authorized; not verified]` 标记并在 Review 披露；跳过不等于通过，未验证范围见 `06-review-commit.md`。
-- 06 Commit 未获授权，不执行 `git add` / `git commit` / `git push`；`06-review-commit.md` 仅记录 Final Review 结论与提交准备。
+- 06 Commit 已获用户明确授权（对话卡片第 1 题"授权提交并推送"）：执行 `git add` → `git commit` → `git push -u origin ai-infra/wally-init-20261208-c60887`，均成功；01/02 秒级时间日志缺口与 04/05 未验证项已在提交说明中披露，未伪造时间。
 
 ## Delivery results
 
-- Commit preparation: Final Review recorded; token snapshot generated with no records; pending commit authorization & 01/02 time-log gap
-- Commit: not executed
-- Push: not executed
+- Commit preparation: Final Review recorded; token snapshot generated with no records; 01/02 time-log gap disclosed in commit message
+- Commit: 5e7cce6 `refactor(memorycore): extract processTask into focused private methods` (11 files, 734 insertions, 169 deletions)
+- Push: `4079968..5e7cce6  ai-infra/wally-init-20261208-c60887 -> ai-infra/wally-init-20261208-c60887`，upstream 设为 `origin/ai-infra/wally-init-20261208-c60887`
