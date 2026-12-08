@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "build": {
+    "command": "cd MemoryCore && npm install --ignore-scripts && npm pack --dry-run",
+    "guide": "",
+    "verify": "curl http://localhost:8420/health",
+    "rollback": "",
+    "readiness": "ready",
+    "gaps": "No rollback command is documented in the reviewed candidate files."
+  },
+  "it": {
+    "command": "hermes-agent/.venv/bin/python MemoryCore/__tests__/e2e/test_hermes_standalone_e2e.py",
+    "guide": "",
+    "success_criteria": "16/16 standalone E2E checks and 23/23 service E2E checks pass (README.deployment.md).",
+    "readiness": "ready",
+    "gaps": ""
+  }
+}

@@ -139,3 +139,10 @@ MemoryCore/scripts/bench-l0-mongo/reports/
 # Local-only: parity snapshots & runtime configs (never commit)
 MemoryProxy/.archive-tmp/
 z_config/
+# wally-init: share project knowledge and SOP rules
+!/.wally/
+/.wally/local/
+/.wally/plans/**/token.json.tmp.*
+/.wally/**/*.bk.*
+/.gitignore.bk.*
+*.bk.[0-9]*
