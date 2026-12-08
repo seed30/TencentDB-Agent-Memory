@@ -132,6 +132,9 @@ interface ClaimedTask extends TaskPayload {
   _stream?: string;
 }
 
+/** Parked retry re-enters processTask with the lock and permit already held. */
+type ProcessTaskResume = { lockKey: string; lockAcquired: true; permitAcquired: true };
+
 interface ParkedTask {
   task: ClaimedTask;
   lockKey: string;
@@ -413,7 +416,7 @@ export class PipelineWorker {
 
   private async processTask(
     task: TaskPayload,
-    resumed?: { lockKey: string; lockAcquired: true; permitAcquired: true },
+    resumed?: ProcessTaskResume,
   ): Promise<void> {
     const claimedTask = task as ClaimedTask;
     const lockKey = resumed?.lockKey ?? this.getLockKey(task);
@@ -425,140 +428,24 @@ export class PipelineWorker {
     if (permitPool && !resumed?.permitAcquired) {
       await permitPool.acquire();
     }
-    let permitReleased = false;
-    const releasePermitOnce = (): void => {
-      if (permitReleased) return;
-      permitReleased = true;
-      if (permitPool) {
-        try { permitPool.release(); }
-        catch (err) {
-          this.logger.warn(`${TAG} permitPool release error: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-    };
+    const releasePermitOnce = this.createPermitReleaser(permitPool);
 
     // stop() may race with a parked retry after it acquired the lock. Do not
     // start new work during shutdown; release both resources and make the PEL
     // message immediately eligible for another live worker.
     if (this.destroyed) {
-      if (resumed?.lockAcquired && lockKey) {
-        try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
-      }
-      await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
-      releasePermitOnce();
+      await this.releaseOnShutdown(claimedTask, lockKey, resumed, releasePermitOnce);
       return;
     }
 
     // consumeTask 或 parked retry 可能在等待 permit 期间被其他节点接管。
     // 执行前必须刷新并验证 PEL owner；失败时不得执行或 ACK。
-    if (!resumed) {
-      const owned = await this.refreshTaskClaim(claimedTask);
-      if (!owned || this.destroyed) {
-        if (this.destroyed) {
-          await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
-        } else {
-          this.noteOwnershipLost(claimedTask, "before execution");
-        }
-        releasePermitOnce();
-        return;
-      }
-    }
+    if (!(await this.ensureClaimBeforeExecution(claimedTask, resumed, releasePermitOnce))) return;
 
     // Lock-free tasks still need a PEL heartbeat. Without it, a long offload
     // can be XAUTOCLAIMed and executed concurrently even though no lock exists.
     if (lockKey === null) {
-      this.runningTasks.set(task.id, task);
-      const abortController = new AbortController();
-      let claimLost = false;
-      let heartbeatPromise: Promise<void> | null = null;
-      const heartbeatTimer = setInterval(() => {
-        // Keep heartbeating during graceful stop while this execution is still
-        // awaited; a hard process exit naturally stops the timer and enables recovery.
-        if (heartbeatPromise || claimLost) return;
-        const heartbeat = (async () => {
-          try {
-            if (await this.refreshTaskClaim(claimedTask, undefined, true)) return;
-            this.noteOwnershipLost(claimedTask, "lock-free claim heartbeat");
-          } catch (err) {
-            this.logger.warn(
-              `${TAG} lock-free claim heartbeat failed (task=${task.id}): ` +
-              `${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          claimLost = true;
-          this.metrics.claimRefreshFailed++;
-          if (!abortController.signal.aborted) {
-            this.metrics.executionAborted++;
-            abortController.abort(new Error("pipeline-worker: lock-free task claim lost"));
-          }
-        })();
-        heartbeatPromise = heartbeat;
-        void heartbeat.then(() => {
-          if (heartbeatPromise === heartbeat) heartbeatPromise = null;
-        });
-      }, this.config.parkedClaimHeartbeatMs);
-      heartbeatTimer.unref?.();
-      const stopHeartbeat = async (): Promise<void> => {
-        clearInterval(heartbeatTimer);
-        if (heartbeatPromise) await heartbeatPromise;
-      };
-
-      try {
-        await this.executeTask(task, abortController.signal);
-        await stopHeartbeat();
-        if (claimLost) return;
-
-        // ACK 必须与 PEL owner 原子校验；失主后不得记 completed 或继续副作用。
-        if (!(await this.ackTaskIfOwned(claimedTask))) {
-          this.noteOwnershipLost(claimedTask, "lock-free ACK");
-          (task as any)._deferredEnqueue = undefined;
-          return;
-        }
-
-        this.metrics.tasksCompleted++;
-        this.logger?.debug?.(`${TAG} Task completed (lock-free): ${task.type} [${task.instanceId}/${task.sessionId}]`);
-      } catch (err) {
-        await stopHeartbeat();
-        if (claimLost) {
-          this.metrics.tasksFailed++;
-          return;
-        }
-        const errMsg = err instanceof Error ? err.message : String(err);
-        this.metrics.tasksFailed++;
-
-        if (retryCount < this.config.maxRetries) {
-          const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount);
-          this.logger.warn(`${TAG} Task failed (lock-free, retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`);
-          await this.sleep(delay);
-          if (this.destroyed) return;
-          const replacement = this.buildRetryTask(task, retryCount + 1);
-          if (!(await this.replacePendingTaskIfOwned(claimedTask, replacement))) {
-            this.noteOwnershipLost(claimedTask, "lock-free retry replace");
-            (task as any)._deferredEnqueue = undefined;
-            return;
-          }
-          this.metrics.tasksRetried++;
-        } else {
-          await this.moveToDeadLetter(task, errMsg, retryCount);
-        }
-      } finally {
-        clearInterval(heartbeatTimer);
-        this.runningTasks.delete(task.id);
-        releasePermitOnce();
-
-        // Deferred enqueue (same as locked path)
-        const deferred = (task as any)._deferredEnqueue as TaskPayload[] | undefined;
-        if (deferred?.length) {
-          for (const dTask of deferred) {
-            try {
-              await this.backend.enqueueTask(dTask);
-              this.logger?.debug?.(`${TAG} Deferred enqueue: ${dTask.type} [${dTask.id}]`);
-            } catch (err) {
-              this.logger?.warn?.(`${TAG} Deferred enqueue failed: ${err instanceof Error ? err.message : String(err)}`);
-            }
-          }
-        }
-      }
+      await this.processLockFreeTask(task, claimedTask, retryCount, releasePermitOnce);
       return;
     }
 
@@ -577,13 +464,192 @@ export class PipelineWorker {
     // Track in-flight task — used by standalone /v2/pipeline/status. Done after
     // lock acquisition so lock-conflict drops don't pollute the running set.
     this.runningTasks.set(task.id, task);
-    let lockLost = false;
+    const lockState = { lost: false };
     // H-11 Step 2: AbortController so renewLock failure can immediately interrupt
     // long-running LLM calls inside the executor (saves token cost and avoids
     // writing data after the lock has been transferred to another worker).
     const abortController = new AbortController();
 
     // Step 2: 启动锁续约 (局部 timer，per-task 独立)
+    const renewTimer = this.startLockRenewal(lockKey, claimedTask, abortController, lockState);
+
+    // Step 3: 执行任务
+    try {
+      await this.executeLockedTask(task, claimedTask, retryCount, abortController, lockState);
+    } finally {
+      // Step 6/7: 停止续约 + 释放锁 + 延迟入队
+      await this.cleanupLockedTask(task, lockKey, renewTimer, releasePermitOnce);
+    }
+  }
+
+  private createPermitReleaser(permitPool: PipelineWorkerConfig["permitPool"]): () => void {
+    let permitReleased = false;
+    return (): void => {
+      if (permitReleased) return;
+      permitReleased = true;
+      if (permitPool) {
+        try { permitPool.release(); }
+        catch (err) {
+          this.logger.warn(`${TAG} permitPool release error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    };
+  }
+
+  private async releaseOnShutdown(
+    claimedTask: ClaimedTask,
+    lockKey: string | null,
+    resumed: ProcessTaskResume | undefined,
+    releasePermitOnce: () => void,
+  ): Promise<void> {
+    if (resumed?.lockAcquired && lockKey) {
+      try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
+    }
+    await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+    releasePermitOnce();
+  }
+
+  private async ensureClaimBeforeExecution(
+    claimedTask: ClaimedTask,
+    resumed: ProcessTaskResume | undefined,
+    releasePermitOnce: () => void,
+  ): Promise<boolean> {
+    if (resumed) return true;
+    const owned = await this.refreshTaskClaim(claimedTask);
+    if (!owned || this.destroyed) {
+      if (this.destroyed) {
+        await this.refreshTaskClaim(claimedTask, this.config.pendingStaleMs);
+      } else {
+        this.noteOwnershipLost(claimedTask, "before execution");
+      }
+      releasePermitOnce();
+      return false;
+    }
+    return true;
+  }
+
+  private async enqueueDeferredTasks(task: TaskPayload): Promise<void> {
+    // Deferred enqueue — executor 可通过 task._deferredEnqueue 暂存需要在锁释放后才入队的任务，
+    // 避免新任务立即被消费时因同 session 锁仍被持有而产生不必要的锁冲突。
+    const deferred = (task as any)._deferredEnqueue as TaskPayload[] | undefined;
+    if (deferred?.length) {
+      for (const dTask of deferred) {
+        try {
+          await this.backend.enqueueTask(dTask);
+          this.logger?.debug?.(`${TAG} Deferred enqueue: ${dTask.type} [${dTask.id}]`);
+        } catch (err) {
+          this.logger?.warn?.(`${TAG} Deferred enqueue failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+  }
+
+  private async handleRetryOrDeadLetter(
+    task: TaskPayload,
+    claimedTask: ClaimedTask,
+    retryCount: number,
+    errMsg: string,
+    path: "lock-free" | "locked",
+  ): Promise<void> {
+    // 指数退避重试（lock-free 路径在 sleep 后额外检查 destroyed）
+    if (retryCount < this.config.maxRetries) {
+      const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
+      const label = path === "lock-free" ? "lock-free, retry" : "retry";
+      this.logger.warn(`${TAG} Task failed (${label} ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`);
+      await this.sleep(delay);
+      if (path === "lock-free" && this.destroyed) return;
+      const replacement = this.buildRetryTask(task, retryCount + 1);
+      const lostTag = path === "lock-free" ? "lock-free retry replace" : "retry replace";
+      if (!(await this.replacePendingTaskIfOwned(claimedTask, replacement))) {
+        this.noteOwnershipLost(claimedTask, lostTag);
+        (task as any)._deferredEnqueue = undefined;
+        return;
+      }
+      this.metrics.tasksRetried++;
+    } else {
+      await this.moveToDeadLetter(task, errMsg, retryCount);
+    }
+  }
+
+  private async processLockFreeTask(
+    task: TaskPayload,
+    claimedTask: ClaimedTask,
+    retryCount: number,
+    releasePermitOnce: () => void,
+  ): Promise<void> {
+    this.runningTasks.set(task.id, task);
+    const abortController = new AbortController();
+    let claimLost = false;
+    let heartbeatPromise: Promise<void> | null = null;
+    const heartbeatTimer = setInterval(() => {
+      // Keep heartbeating during graceful stop while this execution is still
+      // awaited; a hard process exit naturally stops the timer and enables recovery.
+      if (heartbeatPromise || claimLost) return;
+      const heartbeat = (async () => {
+        try {
+          if (await this.refreshTaskClaim(claimedTask, undefined, true)) return;
+          this.noteOwnershipLost(claimedTask, "lock-free claim heartbeat");
+        } catch (err) {
+          this.logger.warn(
+            `${TAG} lock-free claim heartbeat failed (task=${task.id}): ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        claimLost = true;
+        this.metrics.claimRefreshFailed++;
+        if (!abortController.signal.aborted) {
+          this.metrics.executionAborted++;
+          abortController.abort(new Error("pipeline-worker: lock-free task claim lost"));
+        }
+      })();
+      heartbeatPromise = heartbeat;
+      void heartbeat.then(() => {
+        if (heartbeatPromise === heartbeat) heartbeatPromise = null;
+      });
+    }, this.config.parkedClaimHeartbeatMs);
+    heartbeatTimer.unref?.();
+    const stopHeartbeat = async (): Promise<void> => {
+      clearInterval(heartbeatTimer);
+      if (heartbeatPromise) await heartbeatPromise;
+    };
+
+    try {
+      await this.executeTask(task, abortController.signal);
+      await stopHeartbeat();
+      if (claimLost) return;
+
+      // ACK 必须与 PEL owner 原子校验；失主后不得记 completed 或继续副作用。
+      if (!(await this.ackTaskIfOwned(claimedTask))) {
+        this.noteOwnershipLost(claimedTask, "lock-free ACK");
+        (task as any)._deferredEnqueue = undefined;
+        return;
+      }
+
+      this.metrics.tasksCompleted++;
+      this.logger?.debug?.(`${TAG} Task completed (lock-free): ${task.type} [${task.instanceId}/${task.sessionId}]`);
+    } catch (err) {
+      await stopHeartbeat();
+      if (claimLost) {
+        this.metrics.tasksFailed++;
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.metrics.tasksFailed++;
+      await this.handleRetryOrDeadLetter(task, claimedTask, retryCount, errMsg, "lock-free");
+    } finally {
+      clearInterval(heartbeatTimer);
+      this.runningTasks.delete(task.id);
+      releasePermitOnce();
+      await this.enqueueDeferredTasks(task);
+    }
+  }
+
+  private startLockRenewal(
+    lockKey: string,
+    claimedTask: ClaimedTask,
+    abortController: AbortController,
+    lockState: { lost: boolean },
+  ): ReturnType<typeof setInterval> {
     const renewTimer = setInterval(async () => {
       try {
         const renewed = await this.backend.renewLock(lockKey, this.config.workerId, this.config.lockTtlMs);
@@ -593,7 +659,7 @@ export class PipelineWorker {
             `${TAG} Lock renew failed for ${lockKey} (worker=${this.config.workerId}); ` +
             `marking lockLost and aborting executor`,
           );
-          lockLost = true;
+          lockState.lost = true;
           clearInterval(renewTimer);
           // H-11 Step 2: signal the executor to abort. Any in-flight LLM / VDB call
           // wired to this signal will throw an AbortError and tear down cleanly.
@@ -608,7 +674,7 @@ export class PipelineWorker {
         if (!(await this.refreshTaskClaim(claimedTask))) {
           this.metrics.claimRefreshFailed++;
           this.noteOwnershipLost(claimedTask, "active claim heartbeat");
-          lockLost = true;
+          lockState.lost = true;
           clearInterval(renewTimer);
           if (!abortController.signal.aborted) {
             this.metrics.executionAborted++;
@@ -620,7 +686,7 @@ export class PipelineWorker {
         this.logger.warn(
           `${TAG} Lock renew threw for ${lockKey}: ${e instanceof Error ? e.message : String(e)}`,
         );
-        lockLost = true;
+        lockState.lost = true;
         clearInterval(renewTimer);
         if (!abortController.signal.aborted) {
           this.metrics.executionAborted++;
@@ -628,8 +694,16 @@ export class PipelineWorker {
         }
       }
     }, this.config.lockRenewIntervalMs);
+    return renewTimer;
+  }
 
-    // Step 3: 执行任务
+  private async executeLockedTask(
+    task: TaskPayload,
+    claimedTask: ClaimedTask,
+    retryCount: number,
+    abortController: AbortController,
+    lockState: { lost: boolean },
+  ): Promise<void> {
     try {
       await this.executeTask(task, abortController.signal);
 
@@ -638,7 +712,7 @@ export class PipelineWorker {
       // because another worker has already (or will) take over via XPENDING/XCLAIM
       // recovery, and ACK'ing here would cause a silent partial-failure where the
       // task is removed from the stream while only half of its side effects landed.
-      if (lockLost) {
+      if (lockState.lost) {
         this.metrics.lockLostDuringExecution++;
         this.logger.warn(
           `${TAG} Lock lost during execution but task body returned; ` +
@@ -674,53 +748,32 @@ export class PipelineWorker {
       const errMsg = err instanceof Error ? err.message : String(err);
 
       // 检查锁是否丢失 → 如果丢失，不重试（避免重复执行）
-      if (lockLost) {
+      if (lockState.lost) {
         this.logger.warn(`${TAG} Lock lost during execution, aborting: ${task.type} [${task.instanceId}/${task.sessionId}]`);
         this.metrics.tasksFailed++;
         return;
       }
 
       this.metrics.tasksFailed++;
-
-      // 指数退避重试
-      if (retryCount < this.config.maxRetries) {
-        const delay = this.config.retryBaseDelayMs * Math.pow(3, retryCount); // 5s, 15s, 45s
-        this.logger.warn(
-          `${TAG} Task failed (retry ${retryCount + 1}/${this.config.maxRetries}, delay=${delay}ms): ${errMsg}`,
-        );
-        await this.sleep(delay);
-        const replacement = this.buildRetryTask(task, retryCount + 1);
-        if (!(await this.replacePendingTaskIfOwned(claimedTask, replacement))) {
-          this.noteOwnershipLost(claimedTask, "retry replace");
-          (task as any)._deferredEnqueue = undefined;
-          return;
-        }
-        this.metrics.tasksRetried++;
-      } else {
-        await this.moveToDeadLetter(task, errMsg, retryCount);
-      }
-    } finally {
-      // Step 6: 停止续约 + 释放锁
-      clearInterval(renewTimer);
-      this.activeLocks.delete(lockKey);
-      this.runningTasks.delete(task.id);
-      try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
-      releasePermitOnce();
-
-      // Step 7: 延迟入队 — executor 可通过 task._deferredEnqueue 暂存需要在锁释放后才入队的任务，
-      // 避免新任务立即被消费时因同 session 锁仍被持有而产生不必要的锁冲突。
-      const deferred = (task as any)._deferredEnqueue as TaskPayload[] | undefined;
-      if (deferred?.length) {
-        for (const dTask of deferred) {
-          try {
-            await this.backend.enqueueTask(dTask);
-            this.logger?.debug?.(`${TAG} Deferred enqueue: ${dTask.type} [${dTask.id}]`);
-          } catch (err) {
-            this.logger?.warn?.(`${TAG} Deferred enqueue failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
-      }
+      await this.handleRetryOrDeadLetter(task, claimedTask, retryCount, errMsg, "locked");
     }
+  }
+
+  private async cleanupLockedTask(
+    task: TaskPayload,
+    lockKey: string,
+    renewTimer: ReturnType<typeof setInterval>,
+    releasePermitOnce: () => void,
+  ): Promise<void> {
+    // Step 6: 停止续约 + 释放锁
+    clearInterval(renewTimer);
+    this.activeLocks.delete(lockKey);
+    this.runningTasks.delete(task.id);
+    try { await this.backend.releaseLock(lockKey, this.config.workerId); } catch { /* best effort */ }
+    releasePermitOnce();
+
+    // Step 7: 延迟入队
+    await this.enqueueDeferredTasks(task);
   }
 
   // ============================
